@@ -21,8 +21,15 @@
  * which was itself checked against l2-node's production anchoring code.
  */
 
-import { SC_NETWORKS, type ScNetwork } from '@ogmara/sdk';
+import { SC_NETWORKS, addressToPubkey, type ScNetwork } from '@ogmara/sdk';
 import { signAsync } from '@noble/ed25519';
+import { stripControlSequences } from './terminal.js';
+
+/**
+ * Time limit for reading from the chain. Not applied to sending: giving up on
+ * a broadcast that went through would report a paid transaction as failed.
+ */
+const READ_TIMEOUT_MS = 8_000;
 
 /** Raised when a Klever RPC call fails in a way the operator must resolve. */
 export class KleverError extends Error {
@@ -41,12 +48,14 @@ export interface KleverAccount {
 export const KLV_PRECISION = 1_000_000;
 
 /**
- * Cost of an on-chain registration, in whole KLV.
+ * Klever's own transaction cost for a registration, in whole KLV, on top of the
+ * contract's registration fee.
  *
- * ~2 KLV contract fee plus bandwidth. Used only to warn the operator before
- * they spend; the chain is authoritative on the actual charge.
+ * 2 KLV plus bandwidth: the mainnet registrations of December 2026 paid 13.9 to
+ * 14.9 KLV, so this is that with a little headroom. Used only to warn the
+ * operator before they spend; the chain is authoritative on the actual charge.
  */
-export const REGISTRATION_COST_KLV = 4.4;
+export const REGISTRATION_COST_KLV = 16;
 
 /** The Klever RPC base and Ogmara KApp address for a network. */
 export function kleverNetwork(network: ScNetwork): { rpc: string; sc: string } {
@@ -59,7 +68,9 @@ export async function getAccount(network: ScNetwork, address: string): Promise<K
   // The account endpoint lives on the API host, which mirrors the RPC host
   // with `node.` swapped for `api.`.
   const apiUrl = kleverNetwork(network).rpc.replace('//node.', '//api.');
-  const resp = await fetch(`${apiUrl}/v1.0/address/${address}`);
+  const resp = await fetch(`${apiUrl}/v1.0/address/${address}`, {
+    signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+  });
   if (resp.status === 404) return { nonce: 0, balance: 0 };
   if (!resp.ok) {
     throw new KleverError(`Klever account lookup failed: HTTP ${resp.status}`);
@@ -87,6 +98,11 @@ function hexToBytes(hex: string): Uint8Array {
 
 function bytesToBase64(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString('base64');
+}
+
+/** A `klv1…` address as the 32-byte hex argument a contract call expects. */
+export function addressToHex(address: string): string {
+  return Buffer.from(addressToPubkey(address)).toString('hex');
 }
 
 /** Encode `functionName@hexArg…` as the base64 call-data Klever expects. */
@@ -171,7 +187,7 @@ export async function invokeContract(
   const result = await postJson(`${net.rpc}/transaction/broadcast`, { tx: signedTx });
   const error = (result as { error?: string }).error;
   if (error !== undefined && error.length > 0) {
-    throw new KleverError(`Klever rejected the transaction: ${error}`);
+    throw new KleverError(`Klever rejected the transaction: ${printable(error)}`);
   }
 
   const explorerHost =
@@ -179,11 +195,97 @@ export async function invokeContract(
   return { txHash: hash, explorerUrl: `${explorerHost}/transaction/${hash}` };
 }
 
-async function postJson(url: string, body: unknown): Promise<unknown> {
+/**
+ * Whether the contract would credit `address` as the node a user registered
+ * through: registered as a node, and not paused.
+ *
+ * Mirrors the contract's own rule (`is_creditable_node`). The contract does not
+ * refuse a node that fails it; it silently keeps that node's share, so the only
+ * chance to notice is before paying. Throws when the chain cannot be read.
+ */
+export async function isActiveNode(network: ScNetwork, address: string): Promise<boolean> {
+  const arg = addressToHex(address);
+  const [registered, paused] = await Promise.all([
+    queryBool(network, 'isNodeRegistered', arg),
+    queryBool(network, 'isNodePaused', arg),
+  ]);
+  return registered && !paused;
+}
+
+/** Read a boolean contract view that takes one argument. */
+async function queryBool(network: ScNetwork, funcName: string, arg: string): Promise<boolean> {
+  // The VM encodes `true` as a single 0x01 byte and `false` as nothing.
+  const bytes = await queryView(network, funcName, [arg]);
+  if (bytes.length === 0) return false;
+  if (bytes.length === 1 && bytes[0] === 1) return true;
+  throw new KleverError(`Klever contract query ${funcName} failed: not a yes/no answer`);
+}
+
+/** The contract's current registration fee in raw KLV units. */
+export async function readRegistrationFee(network: ScNetwork): Promise<bigint> {
+  return queryUint(network, 'getRegistrationFee');
+}
+
+/** The registering node's share of that fee, in basis points (5000 = 50%). */
+export async function readNodeFeeShareBps(network: ScNetwork): Promise<bigint> {
+  return queryUint(network, 'getNodeFeeShareBps');
+}
+
+/** Read an unsigned number: big-endian bytes, with zero as nothing. */
+async function queryUint(network: ScNetwork, funcName: string): Promise<bigint> {
+  const bytes = await queryView(network, funcName, []);
+  return bytes.length === 0 ? 0n : BigInt(`0x${bytes.toString('hex')}`);
+}
+
+/**
+ * Read a contract view, failing on every error and every malformed answer.
+ *
+ * The SDK's own readers answer 0 when the contract rejects a call. Before a
+ * payment that is dangerous: "fee 0" or "share 0" would read as a fact and the
+ * bot would pay without crediting the node. A real zero or `false` arrives as
+ * `returnCode: "Ok"` with one EMPTY string, so anything less is not an answer.
+ */
+async function queryView(network: ScNetwork, funcName: string, args: string[]): Promise<Buffer> {
+  const net = kleverNetwork(network);
+  const body = (await postJson(
+    `${net.rpc}/vm/query`,
+    { scAddress: net.sc, funcName, args },
+    READ_TIMEOUT_MS,
+  )) as {
+    error?: unknown;
+    data?: { data?: { returnCode?: unknown; returnMessage?: unknown; returnData?: unknown } | null };
+  } | null;
+  const answer = body?.data?.data;
+  const value = Array.isArray(answer?.returnData) ? (answer.returnData[0] as unknown) : undefined;
+  const bytes = typeof value === 'string' ? Buffer.from(value, 'base64') : undefined;
+  if (
+    body?.error ||
+    answer?.returnCode !== 'Ok' ||
+    bytes === undefined ||
+    // `Buffer.from` skips invalid characters instead of failing.
+    bytes.toString('base64') !== value
+  ) {
+    const why = String(
+      body?.error || answer?.returnMessage || (answer?.returnCode !== 'Ok' && answer?.returnCode) || 'malformed answer',
+    );
+    throw new KleverError(
+      `Klever contract query ${funcName} failed: ${printable(why)}`,
+    );
+  }
+  return bytes;
+}
+
+/** RPC text for an error message: it ends up on the operator's terminal. */
+function printable(text: unknown): string {
+  return stripControlSequences(String(text)).slice(0, 400);
+}
+
+async function postJson(url: string, body: unknown, timeoutMs?: number): Promise<unknown> {
   const resp = await fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
+    ...(timeoutMs !== undefined ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
   });
   if (!resp.ok) {
     // The BODY is the diagnosis, not the status code. Klever answers a rejected
@@ -200,7 +302,7 @@ async function postJson(url: string, body: unknown): Promise<unknown> {
       // Body unreadable or not JSON; the status alone will have to do.
     }
     throw new KleverError(
-      `Klever RPC ${url} returned HTTP ${resp.status}${detail === '' ? '' : `: ${detail}`}`,
+      `Klever RPC ${url} returned HTTP ${resp.status}${detail === '' ? '' : `: ${printable(detail)}`}`,
     );
   }
   return resp.json();

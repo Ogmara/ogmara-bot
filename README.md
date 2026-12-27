@@ -119,7 +119,8 @@ puzzle (a few seconds) before its first post is accepted.
 
 Registering does two things: it raises the posting ceiling 6x (see
 [below](#registering-the-wallet-6x-the-posting-limit)) and unlocks editing and
-deleting your own posts. It costs ~4.4 KLV, once.
+deleting your own posts. It costs a one-time fee (500 KLV on mainnet in December
+2026) plus the transaction cost.
 
 ## Configuration
 
@@ -311,10 +312,18 @@ registered on-chain:
 npm run dev -- --register
 ```
 
-Costs **~4.4 KLV, once, non-refundable**, so the bot wallet must hold KLV
-first. The command shows your balance and what you'd unlock, then asks for
-confirmation — it never spends on its own, and it refuses outright when there's
+Costs the network's **registration fee, once, non-refundable**, plus up to ~16 KLV
+transaction cost, so the bot wallet must hold KLV first. The node operators vote
+on the fee; on mainnet it was 500 KLV in December 2026. The command reads the
+current fee from the chain, shows it with your balance and what you'd unlock,
+then asks for confirmation — it never spends on its own, and it refuses outright when there's
 no terminal to confirm at (use `--yes` for scripted runs).
+
+Part of the fee goes to the operator of the node in `node.url`. The bot asks the
+node for its operator wallet and checks on the chain that it is an active node.
+If the node cannot receive its share, the bot stops before paying and says why.
+Add `--no-node-credit` to register anyway; the whole fee then goes to the
+treasury.
 
 The bot reports its registration status at every startup, so you always know
 which tier you're on.
@@ -452,7 +461,7 @@ npm run dev -- --config other.yaml
 npm run dev -- --help
 
 npm run dev -- --set-profile      # publish display name / bio from config
-npm run dev -- --register         # register on-chain (SPENDS ~4.4 KLV, asks first)
+npm run dev -- --register         # register on-chain (SPENDS KLV, shows the price and asks first)
 
 npm test                          # unit tests
 npm run lint                      # typecheck

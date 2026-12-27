@@ -87,6 +87,7 @@ export interface PanelDeps {
   applyProfile: (client: OgmaraClient, spec: ProfileSpec) => Promise<ProfileResult>;
   registerWallet: (
     network: ScNetwork,
+    client: OgmaraClient,
     signer: WalletSigner,
     privateKey: Uint8Array,
   ) => Promise<RegisterResult>;
@@ -799,7 +800,7 @@ async function handle(
     state.registering = true;
     try {
       const key = hexToKey(deps.walletKeyHex);
-      const result = await deps.registerWallet(deps.network(), deps.signer, key);
+      const result = await deps.registerWallet(deps.network(), deps.client(), deps.signer, key);
       // The whole point of registering is the 6x ceiling; adopt it now rather
       // than at the next restart.
       if (result.status === 'registered' || result.status === 'already-registered') {

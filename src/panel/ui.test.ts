@@ -129,10 +129,13 @@ describe('renderScript success/error feedback', () => {
     expect(fn).toMatch(/showSuccess\(t\('account\.registration\.success'/);
   });
 
-  it('reports both other register outcomes (already-registered, insufficient-funds), not just the happy path', () => {
+  it('reports every other register outcome, not just the happy path', () => {
     const fn = extractFunction(script, 'register');
     expect(fn).toContain('already-registered');
     expect(fn).toContain('insufficient-funds');
+    expect(fn).toContain('no-node-credit');
+    expect(fn).toContain('account.registration.nodeUnavailable');
+    expect(fn).toContain('account.registration.nodeNotCreditable');
   });
 
   it('refuses to submit an empty display name rather than silently no-op-ing', () => {

@@ -34,7 +34,17 @@ import {
   type Secrets,
 } from './config.js';
 import { watchConfigFile, type ConfigWatcher } from './configWatcher.js';
-import { applyProfile, checkRegistration, fetchProfile, registerWallet, uploadAvatar } from './identity.js';
+import {
+  applyProfile,
+  checkRegistration,
+  fetchProfile,
+  registerWallet,
+  resolveNodeCredit,
+  uploadAvatar,
+  type NoCreditReason,
+  type NodeCredit,
+  type RegistrationStatus,
+} from './identity.js';
 import {
   ChannelKeyService,
   DeviceIdentityError,
@@ -88,12 +98,14 @@ interface CliArgs {
   register: boolean;
   /** Skip the interactive confirmation on --register. For scripted use. */
   assumeYes: boolean;
+  /** Let --register go ahead when the node cannot receive its share of the fee. */
+  noNodeCredit: boolean;
   showHelp: boolean;
   /** Scaffold config.yaml / generate a wallet key, then exit. Never overwrites either. */
   init: boolean;
 }
 
-function parseArgs(argv: readonly string[]): CliArgs {
+export function parseArgs(argv: readonly string[]): CliArgs {
   const args: CliArgs = {
     configPath: 'config.yaml',
     forceDryRun: false,
@@ -101,6 +113,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
     setProfile: false,
     register: false,
     assumeYes: false,
+    noNodeCredit: false,
     showHelp: false,
     init: false,
   };
@@ -114,6 +127,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
     else if (arg === '--register') args.register = true;
     else if (arg === '--init') args.init = true;
     else if (arg === '--yes' || arg === '-y') args.assumeYes = true;
+    else if (arg === '--no-node-credit') args.noNodeCredit = true;
     else if (arg === '--config') {
       const next = argv[i + 1];
       if (next === undefined) throw new ConfigError('--config requires a path argument');
@@ -148,9 +162,12 @@ First run:
 
 Identity:
   --set-profile     Publish the display name / bio from your config, then exit
-  --register        Register this wallet on-chain, then exit. SPENDS ~4.4 KLV
-                    and cannot be undone. Raises the node's daily posting
-                    ceiling from 50 to 300. Asks for confirmation first.
+  --register        Register this wallet on-chain, then exit. SPENDS the
+                    network's registration fee plus the transaction cost and
+                    cannot be undone. Raises the node's daily posting ceiling
+                    from 50 to 300. Shows the price and asks first.
+  --no-node-credit  With --register: go ahead even if your node cannot receive
+                    its share of the fee (the treasury gets all of it)
   -y, --yes         Skip that confirmation (for scripted use)
 
 Control panel:
@@ -383,7 +400,12 @@ async function runSetProfile(config: Config, secrets: Secrets): Promise<number> 
 }
 
 /** `--register`: register the wallet on-chain after explicit confirmation. */
-async function runRegister(config: Config, secrets: Secrets, assumeYes: boolean): Promise<number> {
+async function runRegister(
+  config: Config,
+  secrets: Secrets,
+  assumeYes: boolean,
+  noNodeCredit: boolean,
+): Promise<number> {
   const publisher = await OgmaraPublisher.create(config, secrets);
   const network = config.node.network;
   console.log(`Wallet:  ${publisher.address}`);
@@ -401,7 +423,7 @@ async function runRegister(config: Config, secrets: Secrets, assumeYes: boolean)
   }
 
   console.log('This wallet is NOT registered on-chain.\n');
-  console.log(`  Cost:     ~${REGISTRATION_COST_KLV} KLV, non-refundable`);
+  console.log(describeCost(status));
   console.log(`  Balance:  ${status.balanceKlv.toFixed(4)} KLV`);
   console.log(
     `  Unlocks:  ${config.posting.nodeDailyRegistered} posts/day instead of ` +
@@ -412,11 +434,25 @@ async function runRegister(config: Config, secrets: Secrets, assumeYes: boolean)
 
   if (!status.canAfford) {
     console.error(
-      `Insufficient funds: need ~${REGISTRATION_COST_KLV} KLV, wallet holds ` +
+      `Insufficient funds: need ~${status.totalCostKlv} KLV, wallet holds ` +
         `${status.balanceKlv.toFixed(4)}. Send KLV to ${publisher.address} and retry.`,
     );
     return 2;
   }
+
+  // Settled before the question, so the operator knows who gets the fee.
+  const credit = await resolveNodeCredit(
+    network,
+    publisher.client,
+    publisher.address,
+    status.registrationFeeKlv,
+  );
+  const { line, refusal } = describeCredit(credit, config.node.url, noNodeCredit);
+  if (refusal !== undefined) {
+    console.error(refusal);
+    return 2;
+  }
+  console.log(`${line}\n`);
 
   if (!assumeYes && !(await confirm('Register this wallet on-chain?'))) {
     console.log('Cancelled. Nothing was spent.');
@@ -424,13 +460,22 @@ async function runRegister(config: Config, secrets: Secrets, assumeYes: boolean)
   }
 
   console.log('\nSubmitting registration…');
-  const result = await registerWallet(network, publisher.signer, hexToKey(secrets.walletKeyHex));
+  const result = await registerWallet(
+    network,
+    publisher.client,
+    publisher.signer,
+    hexToKey(secrets.walletKeyHex),
+    { agreedFeeKlv: status.registrationFeeKlv, allowNoCredit: noNodeCredit },
+  );
   switch (result.status) {
     case 'already-registered':
       console.log('Already registered — nothing was spent.');
       return 0;
     case 'insufficient-funds':
       console.error(`Insufficient funds: need ${result.requiredKlv} KLV, have ${result.balanceKlv}.`);
+      return 2;
+    case 'no-node-credit':
+      console.error(`Not registered, nothing was spent: ${describeNoCredit(result.reason)}.`);
       return 2;
     case 'registered':
       console.log(`Registered. Transaction: ${result.txHash}`);
@@ -440,6 +485,55 @@ async function runRegister(config: Config, secrets: Secrets, assumeYes: boolean)
           'Raise posting.maxPostsPerHour in your config to use the higher ceiling.',
       );
       return 0;
+  }
+}
+
+/** The price line of `--register`: contract fee plus transaction cost. */
+export function describeCost(
+  status: Pick<RegistrationStatus, 'registrationFeeKlv' | 'totalCostKlv'>,
+): string {
+  return (
+    `  Cost:     ~${status.totalCostKlv} KLV, non-refundable ` +
+    `(${status.registrationFeeKlv} KLV registration fee, up to ~${REGISTRATION_COST_KLV} KLV transaction cost)`
+  );
+}
+
+/** What `--register` says about the node's share, or why it stops there. */
+export function describeCredit(
+  credit: NodeCredit,
+  nodeUrl: string,
+  noNodeCredit: boolean,
+): { line: string; refusal?: string } {
+  if (credit.status === 'credited') {
+    return { line: `  Node:     ${credit.node} receives its share of the fee` };
+  }
+  if (credit.status === 'nothing-to-share') {
+    return { line: '  Node:     receives nothing, the network currently shares no fee with nodes' };
+  }
+  const why = describeNoCredit(credit.reason);
+  const line = `  Node:     receives nothing (--no-node-credit), because ${why}`;
+  if (noNodeCredit) return { line };
+  return {
+    line,
+    refusal:
+      `Not registered, nothing was spent: your node (${nodeUrl}) would not receive its share ` +
+      `of the fee, because ${why}.\n` +
+      'Try again later or set another node.url. To register anyway and give the whole fee ' +
+      'to the treasury, add --no-node-credit.',
+  };
+}
+
+/** Finishes "your node would not receive its share, because …". */
+function describeNoCredit(reason: NoCreditReason): string {
+  switch (reason) {
+    case 'node-unavailable':
+      return 'it could not be asked for its operator wallet (offline, or older than l2-node 0.126.0)';
+    case 'no-operator':
+      return 'it names no operator wallet';
+    case 'inactive-node':
+      return 'its operator wallet is not an active registered node on this network';
+    case 'own-wallet':
+      return "its operator wallet is this bot's own wallet, which the contract never credits";
   }
 }
 
@@ -1377,7 +1471,7 @@ async function main(): Promise<void> {
       const secrets = loadSecrets();
       process.exitCode = args.setProfile
         ? await runSetProfile(config, secrets)
-        : await runRegister(config, secrets, args.assumeYes);
+        : await runRegister(config, secrets, args.assumeYes, args.noNodeCredit);
       return;
     }
     process.exitCode = await run(args);

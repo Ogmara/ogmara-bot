@@ -1572,6 +1572,10 @@ async function register() {
       showSuccess(t('account.registration.alreadyDone'));
     } else if (result.status === 'insufficient-funds') {
       showError(t('account.registration.insufficientFunds', { required: result.requiredKlv, balance: result.balanceKlv }));
+    } else if (result.status === 'no-node-credit') {
+      showError(t(result.reason === 'node-unavailable'
+        ? 'account.registration.nodeUnavailable'
+        : 'account.registration.nodeNotCreditable'));
     }
     await refresh();
   } catch (err) {

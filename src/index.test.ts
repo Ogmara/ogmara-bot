@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dailyBudgetWarning, startupRefusal } from './index.js';
+import { dailyBudgetWarning, describeCost, describeCredit, parseArgs, startupRefusal } from './index.js';
 
 /**
  * `index.ts` is mostly CLI orchestration and isn't otherwise unit-tested,
@@ -66,5 +66,38 @@ describe('startupRefusal', () => {
         expect(startupRefusal({ moduleCount: 1, once, panelEnabled })).toBeNull();
       }
     }
+  });
+});
+
+describe('--register', () => {
+  it('shows the registration fee as part of the price, not the transaction cost alone', () => {
+    const line = describeCost({ registrationFeeKlv: 500, totalCostKlv: 516 });
+    expect(line).toContain('~516 KLV');
+    expect(line).toContain('500 KLV registration fee');
+  });
+
+  it('stops when the node would receive nothing, and names the way out', () => {
+    const { refusal } = describeCredit(
+      { status: 'unavailable', reason: 'no-operator' },
+      'https://node.example',
+      false,
+    );
+    expect(refusal).toContain('nothing was spent');
+    expect(refusal).toContain('https://node.example');
+    expect(refusal).toContain('--no-node-credit');
+  });
+
+  it('goes on only with --no-node-credit, which is off by default', () => {
+    expect(parseArgs(['--register']).noNodeCredit).toBe(false);
+    expect(parseArgs(['--register', '--yes']).noNodeCredit).toBe(false);
+    expect(parseArgs(['--register', '--no-node-credit']).noNodeCredit).toBe(true);
+    const result = describeCredit({ status: 'unavailable', reason: 'no-operator' }, 'x', true);
+    expect(result.refusal).toBeUndefined();
+    expect(result.line).toContain('receives nothing');
+  });
+
+  it('names the credited node, and says so when there is nothing to share', () => {
+    expect(describeCredit({ status: 'credited', node: 'klv1node' }, 'x', false).line).toContain('klv1node');
+    expect(describeCredit({ status: 'nothing-to-share' }, 'x', false).line).toContain('shares no fee with nodes');
   });
 });

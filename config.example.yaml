@@ -51,7 +51,7 @@ posting:
   # differently. Values below are the l2-node 0.122.0 defaults.
   #
   # Registering the wallet is the single biggest lever on throughput: 6x the
-  # daily ceiling. Run `--register` (costs ~4.4 KLV, one time).
+  # daily ceiling. Run `--register` (one-time fee; it shows the price and asks first).
   nodeBurstUnverified: 5      # per 10 minutes
   nodeBurstRegistered: 20
   nodeDailyUnverified: 50     # per 24 hours

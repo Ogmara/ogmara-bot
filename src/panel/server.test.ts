@@ -847,6 +847,23 @@ describe('/api/register — spends real KLV, must never fire by accident', () =>
     expect(body.status).toBe('registered');
   });
 
+  it('reports a node that cannot be credited as a normal 200 result and leaves a retry open', async () => {
+    const { baseUrl, fns } = await start({
+      registration: UNREGISTERED,
+      registerWallet: async () => ({ status: 'no-node-credit', reason: 'node-unavailable' }),
+    });
+    for (let i = 0; i < 2; i++) {
+      const res = await fetch(`${baseUrl}/api/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ confirm: true }),
+      });
+      expect(res.status).toBe(200);
+      expect(await json(res)).toEqual({ status: 'no-node-credit', reason: 'node-unavailable' });
+    }
+    expect(fns.registerWallet).toHaveBeenCalledTimes(2);
+  });
+
   it('requires authentication for a non-local caller, even with confirm: true', async () => {
     const { baseUrl, fns } = await start();
     const res = await fetch(`${baseUrl}/api/register`, {

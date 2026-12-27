@@ -5,6 +5,35 @@ All notable changes to ogmara-bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.43.0] - 2026-12-27
+
+### Fixed
+
+- **Registering the bot's wallet never credited the node.** The contract shares
+  the registration fee with the operator of the node a wallet registers through,
+  but only when the call names that node. The bot sent only its public key, so
+  the whole fee went to the treasury. `--register` and the control panel now ask
+  the node for its operator wallet, check on the chain that it is an active node
+  (the contract silently keeps the share otherwise) and name it in the call. If
+  the node cannot be credited, the bot stops before paying and says why.
+- **`--register` asked for confirmation with the wrong price.** It showed ~4.4 KLV,
+  the transaction cost alone, without the registration fee (500 KLV on mainnet).
+  It now shows the fee read from the chain plus the transaction cost, and the
+  node that receives its share. README, help and example config are corrected.
+- An error or a malformed answer from the contract while reading the fee or the
+  node's share stops the registration instead of counting as zero, and
+  `--register` stops if the fee changed after it was shown.
+- Error texts from the Klever RPC are shortened and stripped of terminal control
+  sequences before they are printed.
+- The assumed transaction cost is 16 KLV instead of 4.4: mainnet registrations
+  paid 13.9 to 14.9 KLV. A wallet holding only the fee plus a few KLV was
+  reported as able to register.
+
+### Added
+
+- `--no-node-credit`, together with `--register`: register even if the node
+  cannot receive its share, for example a private node without an operator wallet.
+
 ## [0.42.2] - 2026-12-16
 
 ### Changed
